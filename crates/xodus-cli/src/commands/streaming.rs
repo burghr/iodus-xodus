@@ -63,10 +63,13 @@ fn pending_files<'a>(
 }
 
 enum ProgressEvent {
-    Started { id: usize, name: String, total: u64 },
+    /// `start`: where the file resumes. `credited`: the part of it that
+    /// UpdateRemaining already counted as saved.
+    Started { id: usize, name: String, total: u64, start: u64, credited: u64 },
     Advanced { id: usize, delta: u64 },
     Finished { id: usize },
-    UpdateRemaining { name: String, total: u64 },
+    /// `saved`: bytes of `total` that earlier runs already downloaded.
+    UpdateRemaining { name: String, total: u64, saved: u64 },
     UpdateStatus { name: String },
     Paused { paused: bool },
     Completed { success: bool },
@@ -248,12 +251,14 @@ where
 
         while let Some(event) = rx.recv().await {
             match event {
-                ProgressEvent::Started { id, name, total } => {
+                ProgressEvent::Started { id, name, total, start, .. } => {
                     let cur_progess = multi_progress.add(ProgressBar::new(total).with_style(
                         ProgressStyle::with_template("{msg:30!} {bytes:>12}/{total_bytes:>12} {bytes_per_sec:>12} [{bar:40.cyan/blue}] {percent:>3}%").unwrap()
                         .progress_chars("#>-")
                     ));
                     cur_progess.set_message(name);
+                    cur_progess.inc(start);
+                    total_progess.inc(start);
                     bars.insert(id, cur_progess);
                 }
                 ProgressEvent::Advanced { id, delta } => {
@@ -267,7 +272,7 @@ where
                         bar.finish_and_clear();
                     }
                 }
-                ProgressEvent::UpdateRemaining { name, total } => {
+                ProgressEvent::UpdateRemaining { name, total, .. } => {
                     total_progess.set_message(name);
                     total_progess.set_length(total_progess.position() + total);
                 }
@@ -530,6 +535,7 @@ where
     tx.send(ProgressEvent::UpdateRemaining {
         name: "Downloading".to_owned(),
         total: total_size,
+        saved,
     })
     .await
     .ok();
@@ -578,10 +584,11 @@ where
                 Err(error) => { if !failed.send_replace(true) { failure::report(error.as_ref()); } return; }
             };
             let operation = async {
-            let mut offset = journal
+            let credited = journal
                 .lock()
                 .unwrap()
                 .offset(&job.name, job.content.length);
+            let mut offset = credited;
             if url.starts_with("file://") && offset != job.content.length {
                 offset = 0;
             }
@@ -610,13 +617,11 @@ where
                 id,
                 name: shown,
                 total: job.content.length,
+                start: offset,
+                credited,
             })
             .await
             .ok();
-
-            tx.send(ProgressEvent::Advanced { id, delta: offset })
-                .await
-                .ok();
             if offset == job.content.length {
                 return Ok::<(),failure::Error>(());
             }
