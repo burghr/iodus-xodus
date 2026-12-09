@@ -13,6 +13,7 @@ pub mod achievements;
 pub mod subscription;
 pub mod session;
 pub mod library;
+pub mod package_versions;
 #[cfg(unix)]
 pub mod run;
 pub mod splicense;

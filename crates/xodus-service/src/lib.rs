@@ -17,7 +17,7 @@ mod account_metadata;
 mod connection;
 mod simple_context;
 mod store_license;
-mod store_updates;
+pub mod store_updates;
 mod utils;
 
 const XML_MAGIC: u32 = 0x58445358;

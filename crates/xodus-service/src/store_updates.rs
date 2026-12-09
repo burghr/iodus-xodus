@@ -69,7 +69,7 @@ fn compare(installed: &str, latest: &str) -> Result<(), u32> {
 // the separate download VersionId (confirmed on an actual package response).
 // Accept only the exact four-component + canonical GUID form, not arbitrary
 // trailing text. Compare the numeric version, never the package identity GUID.
-fn package_version(text: &str) -> Result<String, u32> {
+pub fn package_version(text: &str) -> Result<String, u32> {
     if version(text).is_ok() { return Ok(text.to_owned()); }
     let (numeric, suffix) = text.rsplit_once('.').ok_or(INVALID)?;
     let guid = suffix.len() == 36 && suffix.bytes().enumerate().all(|(i, b)| {

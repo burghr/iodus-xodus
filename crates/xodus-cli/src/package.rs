@@ -15,11 +15,11 @@ pub async fn get_content_id(
     Ok(plan.select(None).map_err(std::io::Error::other)?)
 }
 
-pub async fn get_packages(
+/// The authorization header for the package service. One header serves many requests.
+pub async fn authorization(
     client: &reqwest::Client,
     tokens: &TokenManager,
-    content_id: String,
-) -> Result<PackageDetails, Box<dyn std::error::Error>> {
+) -> Result<String, Box<dyn std::error::Error>> {
     let dev_token = tokens.get_device_sts_token()?;
     let Token::Legacy(dev_token) = dev_token else {
         return Err(Box::new(std::io::Error::other("Invalid STS token")));
@@ -31,16 +31,29 @@ pub async fn get_packages(
 
     let xsts_token =
         xodus::api::xbox::run(client, dev_token, legacy, "http://update.xboxlive.com").await?;
+    Ok(xodus::api::xbox::get_xsts_auth_header(xsts_token)?)
+}
 
+pub async fn get_packages(
+    client: &reqwest::Client,
+    tokens: &TokenManager,
+    content_id: String,
+) -> Result<PackageDetails, Box<dyn std::error::Error>> {
+    let authorization = authorization(client, tokens).await?;
+    get_package(client, &authorization, &content_id).await
+}
+
+pub async fn get_package(
+    client: &reqwest::Client,
+    authorization: &str,
+    content_id: &str,
+) -> Result<PackageDetails, Box<dyn std::error::Error>> {
     let response = client
         .get(format!(
             "{XBOX_LIVE_PACKAGES_PC}/GetBasePackage/{content_id}"
         ))
         .header("x-xbl-contract-version", "3")
-        .header(
-            "Authorization",
-            xodus::api::xbox::get_xsts_auth_header(xsts_token)?,
-        )
+        .header("Authorization", authorization)
         .timeout(std::time::Duration::from_secs(30))
         .send()
         .await

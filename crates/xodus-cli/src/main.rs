@@ -48,6 +48,13 @@ enum SubCommand {
         #[arg(long, help = "Include parent-bound PC Durable packages for managed DLC installation")]
         include_dlc: bool,
     },
+    #[command(about = "Read the versions of the current Store packages of games as JSON, without downloading")]
+    PackageVersions {
+        #[arg(required = true, num_args = 1..=200)]
+        products: Vec<String>,
+        #[arg(long, default_value = "US")]
+        market: String,
+    },
     #[command(about = "Download msixvc or xsp files fo given game")]
     Download {
         product: String,
@@ -376,6 +383,9 @@ async fn main() -> ExitCode {
         #[cfg(target_os = "linux")]
         SubCommand::KeyringCreate { .. } => unreachable!(),
         SubCommand::ResolvePackage { .. } => unreachable!(),
+        SubCommand::PackageVersions { products, market } => {
+            commands::package_versions::run(&client, &tokens, products, market).await
+        }
         SubCommand::Download {
             product,
             market,
