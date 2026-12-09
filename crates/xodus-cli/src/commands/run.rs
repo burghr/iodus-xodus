@@ -648,6 +648,23 @@ fn write_launch_stub(stub_path: &Path, fd: RawFd, materialize: bool) -> std::io:
     // Borrow the decrypted memfd without taking ownership; Wine still needs it.
     let image = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(fd) });
     let image_len = image.metadata()?.len();
+
+    // A full copy needs no PE header. A package can also contain DOS programs
+    // for DOSBox (Battlespire: GAME.EXE), which have an MZ header but no PE header.
+    if materialize {
+        let stub = std::fs::File::create(stub_path)?;
+        let mut buffer = vec![0u8; 1024 * 1024];
+        let mut offset = 0u64;
+        while offset < image_len {
+            let bytes = (image_len - offset).min(buffer.len() as u64) as usize;
+            image.read_exact_at(&mut buffer[..bytes], offset)?;
+            stub.write_all_at(&buffer[..bytes], offset)?;
+            offset += bytes as u64;
+        }
+        stub.set_permissions(std::fs::Permissions::from_mode(0o755))?;
+        return Ok(image_len);
+    }
+
     let mut head = vec![0u8; PAGE_SIZE];
     let read = image.read_at(&mut head, 0)?;
     head.truncate(read);
@@ -677,20 +694,9 @@ fn write_launch_stub(stub_path: &Path, fd: RawFd, materialize: bool) -> std::io:
     }
 
     let stub = std::fs::File::create(stub_path)?;
-    if materialize {
-        let mut buffer = vec![0u8; 1024 * 1024];
-        let mut offset = 0u64;
-        while offset < image_len {
-            let bytes = (image_len - offset).min(buffer.len() as u64) as usize;
-            image.read_exact_at(&mut buffer[..bytes], offset)?;
-            stub.write_all_at(&buffer[..bytes], offset)?;
-            offset += bytes as u64;
-        }
-    } else {
-        stub.write_all_at(&head[..size_of_headers], 0)?;
-        // A sparse tail lets Wine probe/map all PE sections without storing game code.
-        stub.set_len(image_len.max(size_of_headers as u64))?;
-    }
+    stub.write_all_at(&head[..size_of_headers], 0)?;
+    // A sparse tail lets Wine probe/map all PE sections without storing game code.
+    stub.set_len(image_len.max(size_of_headers as u64))?;
     stub.set_permissions(std::fs::Permissions::from_mode(0o755))?;
     Ok(image_len)
 }
@@ -1087,6 +1093,15 @@ pub async fn run(
 
     let status = wn.wait().await.unwrap();
 
+    // A launcher can start the game and exit at once (Battlespire: DOSBox\Launcher.exe
+    // starts dosbox.exe). Keep the launch view and the decrypted files until all
+    // processes of the prefix end. Not after a crash: a process can stay in the debugger.
+    if status.success() {
+        if let Some(wineserver) = std::env::var_os("XODUS_WINESERVER") {
+            let _ = Command::new(wineserver).arg("-w").status().await;
+        }
+    }
+
     let _ = std::fs::remove_file(&stub_path);
     drop(mount_workspace);
     drop(launch_mirror);
@@ -1241,6 +1256,28 @@ mod tests {
         let image = inherit_launch_image(file, "Game.exe").unwrap();
         assert_eq!(raw, image.as_raw_fd());
         assert!(!fcntl_getfd(image.as_fd()).unwrap().contains(FdFlags::CLOEXEC));
+    }
+
+    #[test]
+    fn a_full_copy_accepts_a_dos_program_and_a_stub_still_needs_a_pe_header() {
+        use std::io::Write;
+        // A DOS program: MZ header, e_lfanew beyond the image (Battlespire GAME.EXE).
+        let mut image = vec![0u8; 512];
+        image[..2].copy_from_slice(b"MZ");
+        image[0x3c..0x40].copy_from_slice(&0x0010_0000u32.to_le_bytes());
+        image[0x100] = 0xcd;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(&image).unwrap();
+        let root = tempfile::tempdir().unwrap();
+
+        let copy = root.path().join("GAME.EXE");
+        assert_eq!(write_launch_stub(&copy, file.as_raw_fd(), true).unwrap(), 512);
+        assert_eq!(std::fs::read(&copy).unwrap(), image);
+
+        let stub = root.path().join("GAME.EXE.xodus-launch.exe");
+        let error = write_launch_stub(&stub, file.as_raw_fd(), false).unwrap_err();
+        assert!(error.to_string().contains("PE header lies outside the first page"));
+        assert!(!stub.exists());
     }
 
     #[test]
