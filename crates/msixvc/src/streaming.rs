@@ -45,6 +45,15 @@ impl ResumeDigest {
     }
 }
 
+/// The metadata ends at an unknown position, so this limits the bytes that a
+/// metadata read requests but does not use.
+const METADATA_PARTS: usize = 16;
+
+enum MetadataReader {
+    First(crate::streaming_http::RangeReader),
+    Parallel(crate::parallel_http::ParallelReader),
+}
+
 type ByteStream = Pin<Box<dyn Stream<Item = std::io::Result<Bytes>> + Send>>;
 type PendingHttpOpen = Pin<Box<dyn Future<Output = std::io::Result<OpenedHttpStream>> + Send>>;
 
@@ -631,6 +640,7 @@ async fn open_http_stream(
 async fn open_http_stream_with_policy(
     client: reqwest::Client, url: String, start: Option<u64>, policy: crate::streaming_http::Policy,
 ) -> std::io::Result<OpenedHttpStream> {
+    use crate::parallel_http::{PART, ParallelReader};
     use crate::streaming_http::{RangeReader, TransferError};
     use reqwest::header::{ACCEPT_ENCODING, CONTENT_ENCODING};
     let mut attempt = 0u32;
@@ -721,9 +731,27 @@ async fn open_http_stream_with_policy(
         }
     };
 
-    let reader = RangeReader::from_response(&client, &url, actual_start, len, response, policy);
-    let stream = futures_util::stream::try_unfold(reader, |mut reader| async move {
-        reader.next().await.map(|bytes| bytes.map(|bytes| (bytes, reader))).map_err(Error::other)
+    // The first response gives the size and the first bytes. A longer read then
+    // continues over several connections.
+    let first = RangeReader::from_response(&client, &url, actual_start, len, response, policy);
+    let switch = actual_start.saturating_add(PART);
+    let stream = futures_util::stream::try_unfold(MetadataReader::First(first), move |mut reader| {
+        let (client, url) = (client.clone(), url.clone());
+        async move {
+            if let MetadataReader::First(first) = &reader
+                && first.position() >= switch && first.position() < len
+            {
+                reader = MetadataReader::Parallel(
+                    ParallelReader::new(&client, &url, first.position(), len - 1, policy)
+                        .with_max_window(METADATA_PARTS),
+                );
+            }
+            let bytes = match &mut reader {
+                MetadataReader::First(reader) => reader.next().await,
+                MetadataReader::Parallel(reader) => reader.next().await,
+            };
+            bytes.map(|bytes| bytes.map(|bytes| (bytes, reader))).map_err(Error::other)
+        }
     });
     Ok(OpenedHttpStream {
         start: actual_start,
@@ -869,13 +897,14 @@ mod tests {
                 } else {
                     (start as i64 + config.resume_start_adjustment) as u64
                 };
-                let body = config.body[adjusted_start as usize..].to_vec();
+                let end = parse_range_end(&range).map_or(body_len, |end| (end + 1).min(body_len));
+                let body = config.body[adjusted_start as usize..end as usize].to_vec();
                 let content_length = body.len();
                 (
                     "HTTP/1.1 206 Partial Content\r\n".to_owned(),
                     format!(
                         "Content-Length: {content_length}\r\nContent-Range: bytes {adjusted_start}-{}/{body_len}\r\nConnection: close\r\n",
-                        body_len.saturating_sub(1)
+                        end.saturating_sub(1)
                     ),
                     body,
                 )
@@ -900,6 +929,10 @@ mod tests {
         start
             .parse::<u64>()
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+
+    fn parse_range_end(range: &str) -> Option<u64> {
+        range.split_once('-')?.1.parse().ok()
     }
 
     fn cache_path(name: &str) -> PathBuf {

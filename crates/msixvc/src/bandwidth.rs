@@ -13,6 +13,10 @@ pub fn set_limit_kib(kib: u32) {
         .speed
         .send_replace(u64::from(kib.min(1_048_576)) * 1024);
 }
+/// The limit in bytes for each second. 0 is no limit.
+pub(crate) fn limit() -> u64 {
+    *shared().speed.borrow()
+}
 pub(crate) async fn acquire(bytes: usize) {
     shared().acquire(bytes).await;
 }

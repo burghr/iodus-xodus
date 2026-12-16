@@ -100,11 +100,12 @@ impl RangeReader {
         reader.body = Some(Box::pin(response.bytes_stream()));
         reader
     }
-    pub fn disconnect(&mut self) {
-        self.body = None;
-        self.pending = Bytes::new();
-        self.failures = 0;
-        self.idle_spent = Duration::ZERO;
+    /// The size of the complete package, after the first response.
+    pub fn total(&self) -> Option<u64> {
+        self.total
+    }
+    pub fn position(&self) -> u64 {
+        self.position
     }
     fn remaining(&self) -> Duration {
         self.policy.budget.saturating_sub(self.idle_spent)

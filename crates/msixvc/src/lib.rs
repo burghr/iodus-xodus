@@ -4,6 +4,7 @@ pub mod hash_tree;
 pub mod layout;
 pub mod math;
 pub mod models;
+mod parallel_http;
 pub mod streaming;
 pub mod streaming_http;
 pub mod streaming_ntfs;

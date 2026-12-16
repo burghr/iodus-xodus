@@ -390,6 +390,8 @@ where
         };
         rfiles.extend(sfiles);
     }
+    // This closes the connections of the metadata.
+    drop(remote_file);
 
     let file = OpenOptions::new()
         .read(true)

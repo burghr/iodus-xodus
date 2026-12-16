@@ -43,17 +43,7 @@ async fn streaming_throughput_batches_page_writes_without_changing_plain_bytes_o
         let stored = (length as usize).div_ceil(PAGE_SIZE) * PAGE_SIZE;
         let body: Vec<u8> = (0..stored).map(|i| (i % 251) as u8).collect();
         let expected = body[..length].to_vec();
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                request.push(socket.read_u8().await.unwrap());
-            }
-            socket.write_all(format!("HTTP/1.1 206 Test\r\nContent-Length: {stored}\r\nContent-Range: bytes 0-{}/{stored}\r\nConnection: close\r\n\r\n",stored-1).as_bytes()).await.unwrap();
-            socket.write_all(&body).await.unwrap();
-        });
+        let server = crate::parallel_http::tests::fake(std::sync::Arc::new(body), Default::default()).await;
         let file = SegmentFile {
             offset: 0,
             length: length as u64,
@@ -70,7 +60,7 @@ async fn streaming_throughput_batches_page_writes_without_changing_plain_bytes_o
             XvdFile::download_segment_http(
                 &[],
                 &reqwest::Client::new(),
-                &format!("http://{address}/fixture"),
+                &server.url,
                 &mut writer,
                 &file,
                 [0; 32],
@@ -86,7 +76,6 @@ async fn streaming_throughput_batches_page_writes_without_changing_plain_bytes_o
         .await
         .unwrap()
         .unwrap();
-        server.await.unwrap();
         assert_eq!(writer.data, expected);
         assert_eq!(positions.last(), Some(&(length as u64)));
         assert!(writer.largest <= 256 * 1024);

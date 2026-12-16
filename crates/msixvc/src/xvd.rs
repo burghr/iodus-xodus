@@ -28,7 +28,8 @@ use crate::models::xvd::{
     XvdUserDataPackageFileEntry, XvdUserDataPackageFilesHeader,
 };
 use crate::streaming_ntfs::collect_ntfs_stream_layouts;
-use crate::streaming_http::{Policy, RangeReader, TransferError};
+use crate::parallel_http::ParallelReader;
+use crate::streaming_http::{Policy, TransferError};
 
 #[path = "streaming_hash_cache.rs"]
 mod hash_cache;
@@ -937,7 +938,7 @@ impl XvdFile {
         let mut last_checkpoint = resume_offset;
         let start = sfile.offset.checked_add(v).ok_or(TransferError::new("transfer-range", 0))?;
         let end = sfile.offset.checked_add(page_length - 1).ok_or(TransferError::new("transfer-range", 0))?;
-        let mut transfer = RangeReader::new(client, url, start, end, Policy::default());
+        let mut transfer = ParallelReader::new(client, url, start, end, Policy::default());
         loop {
             if page_in_section >= page_start + page_count || remaining == 0 {
                 break;
