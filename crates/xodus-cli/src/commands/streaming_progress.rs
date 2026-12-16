@@ -105,8 +105,20 @@ impl State {
                 let traffic=self.traffic.get_or_insert((0,0));
                 traffic.0=traffic.0.saturating_add(network); traffic.1=traffic.1.saturating_add(reused);
             }
-            ProgressEvent::Started { id, total, .. } => {
-                self.files.insert(id, (0, total));
+            ProgressEvent::Started {
+                id,
+                total,
+                start,
+                credited,
+                ..
+            } => {
+                // The saved bytes were counted at UpdateRemaining. A resume
+                // can start a little earlier (a rewound final page) or at 0.
+                self.completed = self
+                    .completed
+                    .saturating_add(start)
+                    .saturating_sub(credited);
+                self.files.insert(id, (start, total));
             }
             ProgressEvent::Advanced { id, delta } => {
                 if self.phase == "downloading" {
@@ -123,10 +135,10 @@ impl State {
                     self.completed = self.completed.saturating_add(total - position);
                 }
             }
-            ProgressEvent::UpdateRemaining { total, .. } => {
+            ProgressEvent::UpdateRemaining { total, saved, .. } => {
                 self.phase = "downloading";
                 self.total = Some(total);
-                self.completed = 0;
+                self.completed = saved;
                 return true;
             }
             ProgressEvent::UpdateStatus { name } => {
@@ -211,11 +223,14 @@ mod tests {
         state.apply(ProgressEvent::UpdateRemaining {
             name: "Downloading".into(),
             total: 100,
+            saved: 0,
         });
         state.apply(ProgressEvent::Started {
             id: 1,
             name: "private path".into(),
             total: 100,
+            start: 0,
+            credited: 0,
         });
         state.apply(ProgressEvent::Advanced {
             id: usize::MAX,
@@ -227,6 +242,55 @@ mod tests {
         state.apply(ProgressEvent::Finished { id: 1 });
         assert_eq!(state.completed, 100);
         assert!(!state.record(1, 2).to_string().contains("private path"));
+    }
+    #[test]
+    fn streaming_progress_counts_resumed_bytes_at_once_and_never_twice() {
+        let mut state = State::default();
+        // Earlier runs saved a whole file of 40 and 20 of a file of 60.
+        state.apply(ProgressEvent::UpdateRemaining {
+            name: "Downloading".into(),
+            total: 200,
+            saved: 60,
+        });
+        assert_eq!(
+            state.completed, 60,
+            "Saved bytes count before any file starts"
+        );
+        state.apply(ProgressEvent::Started {
+            id: 1,
+            name: "done".into(),
+            total: 40,
+            start: 40,
+            credited: 40,
+        });
+        state.apply(ProgressEvent::Finished { id: 1 });
+        state.apply(ProgressEvent::Started {
+            id: 2,
+            name: "half".into(),
+            total: 60,
+            start: 20,
+            credited: 20,
+        });
+        assert_eq!(state.completed, 60);
+        state.apply(ProgressEvent::Advanced { id: 2, delta: 40 });
+        state.apply(ProgressEvent::Finished { id: 2 });
+        assert_eq!(state.completed, 100);
+        // A file whose resume rewinds by 4 gives those bytes back.
+        state.apply(ProgressEvent::UpdateRemaining {
+            name: "Downloading".into(),
+            total: 100,
+            saved: 50,
+        });
+        state.apply(ProgressEvent::Started {
+            id: 3,
+            name: "rewound".into(),
+            total: 100,
+            start: 46,
+            credited: 50,
+        });
+        assert_eq!(state.completed, 46);
+        state.apply(ProgressEvent::Finished { id: 3 });
+        assert_eq!(state.completed, 100);
     }
     #[test]
     fn streaming_progress_preserves_real_failure_and_control_contract() {
