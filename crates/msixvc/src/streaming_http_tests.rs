@@ -208,7 +208,7 @@ async fn streaming_http_retries_are_bounded_and_keep_actual_status() {
             .await
             .unwrap_err()
             .stage,
-        "transfer-request"
+        "transfer-connect"
     );
 }
 #[tokio::test]
@@ -287,4 +287,41 @@ fn streaming_http_policy_and_error_metadata_are_bounded_and_url_free() {
         TransferError::new("transfer-http", 403).diagnostic(),
         "NEXUS_TRANSFER_DIAGNOSTIC_V1 transfer-http 403"
     );
+}
+
+#[tokio::test]
+async fn streaming_http_waits_for_a_server_that_comes_back() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let task = tokio::spawn(async move {
+        sleep(Duration::from_millis(400)).await;
+        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = vec![];
+        while !request.ends_with(b"\r\n\r\n") {
+            request.push(socket.read_u8().await.unwrap());
+        }
+        socket.write_all(reply(206, "bytes 0-2/3", "abc").as_bytes()).await.unwrap();
+    });
+    let policy = Policy { budget: Duration::from_secs(5), ..policy() };
+    let url = format!("http://{address}/package");
+    let mut reader = RangeReader::new(&reqwest::Client::new(), &url, 0, 2, policy);
+    assert_eq!(collect(&mut reader).await.unwrap(), b"abc", "more tries than the retry count");
+    task.await.unwrap();
+}
+#[tokio::test]
+async fn streaming_http_names_the_kind_of_a_failed_connection() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let closed = format!("http://{}/package?token=PRIVATE", listener.local_addr().unwrap());
+    drop(listener);
+    for (url, stage) in [
+        (closed.as_str(), "transfer-connect"),
+        ("http://no-such-host.invalid/package?token=PRIVATE", "transfer-dns"),
+    ] {
+        let policy = Policy { timeout: Duration::from_secs(3), budget: Duration::from_millis(3100), ..policy() };
+        let error = collect(&mut RangeReader::new(&reqwest::Client::new(), url, 0, 2, policy)).await.unwrap_err();
+        assert_eq!(error, TransferError::new(stage, 0));
+        assert!(!error.to_string().contains("PRIVATE"));
+    }
 }

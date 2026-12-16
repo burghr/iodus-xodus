@@ -110,10 +110,18 @@ impl RangeReader {
     fn remaining(&self) -> Duration {
         self.policy.budget.saturating_sub(self.idle_spent)
     }
+    /// The network can be gone for a while, for example when the router starts
+    /// again. Such an error uses the whole time budget, not the retry count.
+    async fn reconnect(&mut self, error: TransferError) -> Result<(), TransferError> {
+        self.retry_up_to(error, u32::MAX).await
+    }
     async fn retry(&mut self, error: TransferError) -> Result<(), TransferError> {
+        self.retry_up_to(error, self.policy.retries).await
+    }
+    async fn retry_up_to(&mut self, error: TransferError, retries: u32) -> Result<(), TransferError> {
         // Never poll an exhausted/broken old stream after a reconnect fails.
         self.body = None;
-        if self.failures >= self.policy.retries || self.remaining().is_zero() {
+        if self.failures >= retries || self.remaining().is_zero() {
             return Err(error);
         }
         let delay = self
@@ -167,12 +175,11 @@ impl RangeReader {
                         continue;
                     }
                     Ok(Err(error)) => {
-                        let stage = if error.is_timeout() {
-                            "transfer-headers-timeout"
+                        if error.is_timeout() {
+                            self.retry(TransferError::new("transfer-headers-timeout", 0)).await?;
                         } else {
-                            "transfer-request"
-                        };
-                        self.retry(TransferError::new(stage, 0)).await?;
+                            self.reconnect(TransferError::new(request_stage(&error), 0)).await?;
+                        }
                         continue;
                     }
                     Ok(Ok(response)) => response,
@@ -241,6 +248,17 @@ impl RangeReader {
             }
         }
     }
+}
+/// The kind of a failed request, without its URL.
+fn request_stage(error: &reqwest::Error) -> &'static str {
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        if cause.to_string().contains("dns error") {
+            return "transfer-dns";
+        }
+        source = cause.source();
+    }
+    if error.is_connect() { "transfer-connect" } else { "transfer-request" }
 }
 fn valid_range(response: &reqwest::Response, start: u64, end: u64) -> Option<(u64, u64)> {
     let raw = response
