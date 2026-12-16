@@ -106,6 +106,7 @@ pub(crate) fn finish(root: &Path, cache: &Path, final_path: &Path) -> io::Result
     if !file.metadata()?.is_file() { return Err(io::Error::other("invalid package metadata")); }
     file.sync_all()?;
     fs::rename(cache, final_path)?;
+    msixvc::prefix_record::remove(cache)?;
     File::open(root)?.sync_all()?;
     if incomplete(root)? {
         fs::remove_file(root.join(INCOMPLETE))?;

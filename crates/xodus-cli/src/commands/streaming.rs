@@ -180,11 +180,11 @@ pub async fn run(
         let http_file = match streaming::HttpRead::open(
             client.clone(),
             url,
-            Some(|c, _| {
+            Some(|c: u64, _| {
                 if tx
                     .try_send(ProgressEvent::Advanced {
                         id: usize::MAX,
-                        delta: c - pos,
+                        delta: c.saturating_sub(pos),
                     })
                     .is_ok()
                 {
@@ -233,7 +233,7 @@ async fn run_cli_reader<Reader>(
     pause: tokio::sync::watch::Receiver<bool>,
 ) -> ExitCode
 where
-    Reader: AsyncRead + Unpin,
+    Reader: AsyncRead + tokio::io::AsyncSeek + Unpin,
 {
     let reporter = tokio::spawn(async move {
         if progress_json {
@@ -325,7 +325,7 @@ async fn run_reader<Reader>(
     pause: tokio::sync::watch::Receiver<bool>,
 ) -> ExitCode
 where
-    Reader: AsyncRead + Unpin,
+    Reader: AsyncRead + tokio::io::AsyncSeek + Unpin,
 {
     let out: &Path = Path::new(&destination);
 
@@ -343,7 +343,7 @@ where
     let cache_path = out.join(".xodus-streaming-tmp.msixvc");
     let final_path = out.join(".xodus-streaming.msixvc");
 
-    let mut remote_file = match streaming::PrefixCacheFile::new(reader, l, cache_path.clone()).await {
+    let mut remote_file = match streaming::PrefixCacheFile::reuse(reader, l, cache_path.clone()).await {
         Ok(file) => file,
         Err(error) => { failure::report(&error); return ExitCode::FAILURE; }
     };
@@ -390,8 +390,10 @@ where
         };
         rfiles.extend(sfiles);
     }
-    // This closes the connections of the metadata.
-    drop(remote_file);
+    // A resumed download uses this prefix again. This also closes its connections.
+    if let Err(error) = remote_file.save_prefix(cache_path.clone()).await {
+        failure::report(&error); return ExitCode::FAILURE;
+    }
 
     let file = OpenOptions::new()
         .read(true)

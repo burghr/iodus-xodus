@@ -12,6 +12,9 @@ use tokio::io::{AsyncRead, AsyncSeek, AsyncWrite, ReadBuf};
 const UPSTREAM_READ_CHUNK_SIZE: usize = 64 * 1024;
 
 #[cfg(test)]
+#[path = "streaming_reuse_tests.rs"]
+mod reuse_tests;
+#[cfg(test)]
 #[path = "streaming_metadata_tests.rs"]
 mod metadata_tests;
 
@@ -189,6 +192,27 @@ impl<'t> HttpRead<'t> {
     }
 }
 
+/// Only an absolute position: the next read opens a new request there.
+impl AsyncSeek for HttpRead<'_> {
+    fn start_seek(mut self: Pin<&mut Self>, position: SeekFrom) -> std::io::Result<()> {
+        let SeekFrom::Start(position) = position else {
+            return Err(ErrorKind::Unsupported.into());
+        };
+        if position > self.len {
+            return Err(Error::new(ErrorKind::InvalidInput, "seek past remote end"));
+        }
+        self.pos = position;
+        self.pending_open = None;
+        self.active = None;
+        self.pending_chunk = None;
+        self.pending_chunk_offset = 0;
+        Ok(())
+    }
+    fn poll_complete(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<u64>> {
+        Poll::Ready(Ok(self.pos))
+    }
+}
+
 impl<'t> AsyncRead for HttpRead<'t> {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -272,6 +296,8 @@ pub struct PrefixCacheFile<R> {
     cache_write_state: CacheWriteState,
     cache_write_pos: u64,
     upstream_buf: Vec<u8>,
+    /// The length that the record on the disk covers.
+    recorded_len: u64,
 }
 
 impl<R> PrefixCacheFile<R>
@@ -301,6 +327,7 @@ where
             cache_reader,
             cache_writer,
             cached_len: 0,
+            recorded_len: 0,
             pending_seek: None,
             pending_chunk: None,
             pending_chunk_offset: 0,
@@ -321,6 +348,72 @@ where
 
     pub fn cached_len(&self) -> u64 {
         self.cached_len
+    }
+
+    /// Like `new`, but use the prefix that `save_prefix` recorded, if it is
+    /// complete and the package on the server has the same header. The header
+    /// contains the root hash of the package.
+    pub async fn reuse(mut upstream: R, len: u64, cache_path: impl AsRef<std::path::Path>) -> std::io::Result<Self>
+    where
+        R: AsyncSeek,
+    {
+        use tokio::io::{AsyncReadExt, AsyncSeekExt};
+        const HEADER: u64 = 64 * 1024;
+        let path = cache_path.as_ref().to_owned();
+        let checked = path.clone();
+        let saved = tokio::task::spawn_blocking(move || crate::prefix_record::verified(&checked, len))
+            .await
+            .map_err(Error::other)?;
+        let Some(saved) = saved else {
+            crate::prefix_record::remove(&path)?;
+            return Self::new(upstream, len, path).await;
+        };
+        let mut remote = vec![0u8; saved.min(HEADER) as usize];
+        upstream.read_exact(&mut remote).await?;
+        let mut cache_reader = File::open(&path).await?;
+        let mut local = vec![0u8; remote.len()];
+        cache_reader.read_exact(&mut local).await?;
+        if local != remote {
+            upstream.seek(SeekFrom::Start(0)).await?;
+            crate::prefix_record::remove(&path)?;
+            return Self::new(upstream, len, path).await;
+        }
+        upstream.seek(SeekFrom::Start(saved)).await?;
+        let mut cache_writer = OpenOptions::new().write(true).open(&path).await?;
+        // Bytes after the recorded length have no checksum.
+        cache_writer.set_len(saved).await?;
+        cache_writer.seek(SeekFrom::Start(saved)).await?;
+        Ok(Self {
+            upstream,
+            len,
+            pos: 0,
+            cache_reader,
+            cache_writer,
+            cached_len: saved,
+            recorded_len: saved,
+            pending_seek: None,
+            pending_chunk: None,
+            pending_chunk_offset: 0,
+            cache_read_state: CacheReadState::Idle,
+            cache_write_state: CacheWriteState::Idle,
+            cache_write_pos: saved,
+            upstream_buf: vec![0u8; UPSTREAM_READ_CHUNK_SIZE],
+        })
+    }
+
+    /// Record the prefix for `reuse`, and close the connections of the source.
+    pub async fn save_prefix(mut self, cache_path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        // The last write can still be in progress.
+        tokio::io::AsyncWriteExt::flush(&mut self.cache_writer).await?;
+        let (length, package, recorded) = (self.cache_write_pos, self.len, self.recorded_len);
+        drop(self);
+        if length == recorded {
+            return Ok(());
+        }
+        let path = cache_path.as_ref().to_owned();
+        tokio::task::spawn_blocking(move || crate::prefix_record::save(&path, length, package))
+            .await
+            .map_err(Error::other)?
     }
 
     fn poll_copy_from_cache(
