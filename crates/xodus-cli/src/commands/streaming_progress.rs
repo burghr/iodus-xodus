@@ -176,6 +176,17 @@ impl State {
     }
 }
 
+/// Applies `event`. `previous` is the byte count that the next rate starts from.
+fn apply_for_rate(state: &mut State, event: ProgressEvent, previous: &mut u64) -> bool {
+    let resumed = matches!(event, ProgressEvent::UpdateRemaining { .. });
+    let transition = state.apply(event);
+    if resumed {
+        // Saved bytes are not new traffic: keep them out of the rate.
+        *previous = state.completed;
+    }
+    transition
+}
+
 pub(super) async fn report(mut events: mpsc::Receiver<ProgressEvent>) {
     let mut state = State {
         phase: "initializing",
@@ -186,7 +197,7 @@ pub(super) async fn report(mut events: mpsc::Receiver<ProgressEvent>) {
     let mut previous = 0;
     emit(&state, sequence, 0);
     while let Some(event) = events.recv().await {
-        let transition = state.apply(event);
+        let transition = apply_for_rate(&mut state, event, &mut previous);
         let elapsed = last.elapsed();
         if transition || elapsed >= Duration::from_millis(200) {
             let rate = if state.paused {
@@ -291,6 +302,38 @@ mod tests {
         assert_eq!(state.completed, 46);
         state.apply(ProgressEvent::Finished { id: 3 });
         assert_eq!(state.completed, 100);
+    }
+    #[test]
+    fn streaming_progress_keeps_saved_bytes_out_of_the_rate() {
+        let mut state = State::default();
+        let mut previous = 0;
+        assert!(apply_for_rate(
+            &mut state,
+            ProgressEvent::UpdateRemaining {
+                name: "Downloading".into(),
+                total: 100,
+                saved: 60,
+            },
+            &mut previous,
+        ));
+        assert_eq!((state.completed, previous), (60, 60));
+        apply_for_rate(
+            &mut state,
+            ProgressEvent::Started {
+                id: 1,
+                name: "half".into(),
+                total: 100,
+                start: 60,
+                credited: 60,
+            },
+            &mut previous,
+        );
+        apply_for_rate(
+            &mut state,
+            ProgressEvent::Advanced { id: 1, delta: 10 },
+            &mut previous,
+        );
+        assert_eq!(state.completed - previous, 10, "Only new bytes count");
     }
     #[test]
     fn streaming_progress_preserves_real_failure_and_control_contract() {
